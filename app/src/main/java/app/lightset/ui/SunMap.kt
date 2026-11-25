@@ -1,7 +1,12 @@
 package app.lightset.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,10 +15,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +60,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -79,7 +87,8 @@ private val Ink = Color(0xFF2A2A2D)
 /**
  * A map with the sun drawn around a place (the pin, or the phone): the day's path as a
  * ring, where higher is nearer the middle; sunrise and sunset lines; the sun at the
- * slider's time and the shadow it casts. Long-press to move the pin, or search for a place.
+ * slider's time and the shadow it casts. Long-press to move the pin, or search for a place;
+ * the corner button goes back to the phone, found with GPS.
  */
 @Composable
 internal fun SunMap(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
@@ -149,6 +158,33 @@ internal fun SunMap(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
         }
     }
 
+    // "My location": centre on the phone now, and again once the GPS fix comes in.
+    var recenter by remember { mutableStateOf(false) }
+    LaunchedEffect(map, recenter, state.place, state.locating) {
+        val m = map ?: return@LaunchedEffect
+        if (!recenter) return@LaunchedEffect
+        val p = state.place ?: return@LaunchedEffect
+        m.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(p.lat, p.lon), maxOf(m.cameraPosition.zoom, 16.0)))
+        if (!state.locating) recenter = false
+    }
+    // Precise location is asked for once a visit: if the user keeps approximate, don't nag.
+    var askedPrecise by rememberSaveable { mutableStateOf(false) }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        recenter = true
+        vm.goToMyLocation()
+    }
+    val goToMe = {
+        recenter = true
+        val precise = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!precise && !askedPrecise) {
+            askedPrecise = true
+            permissionLauncher.launch(LOCATION_PERMISSIONS)
+        } else {
+            vm.goToMyLocation()
+        }
+    }
+
     val place = state.shownPlace
     // One selection for both the overlay and the panel.
     val sel = place?.let { rememberSelection(state, it) }
@@ -174,8 +210,21 @@ internal fun SunMap(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
                     }
                 }
             }
+            MyLocationButton(state.locating, goToMe, Modifier.align(Alignment.BottomEnd).padding(16.dp))
         }
         if (sel != null) TimePanel(state, vm, fmt, sel)
+    }
+}
+
+/** Back to the phone's own place on the map, with a spinner while it's being found. */
+@Composable
+private fun MyLocationButton(locating: Boolean, onClick: () -> Unit, modifier: Modifier) {
+    Box(
+        modifier.size(48.dp).background(Scrim, CircleShape).clickable(enabled = !locating, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (locating) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Color.White)
+        else Icon(Icons.Filled.MyLocation, contentDescription = "Go to my location", tint = Color.White, modifier = Modifier.size(24.dp))
     }
 }
 

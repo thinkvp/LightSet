@@ -244,11 +244,15 @@ private fun StatusLine(state: SunUiState, fmt: TimeFormats) {
     }
 }
 
+internal val LOCATION_PERMISSIONS = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
 @Composable
 private fun LocationPermission(vm: SunViewModel, compact: Boolean = false) {
     val context = LocalContext.current
     var denied by rememberSaveable { mutableStateOf(false) }
-    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+    // Asking for both lets Android offer precise or approximate; either works.
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        val ok = result.values.any { it }
         denied = !ok
         vm.onPermissionResult(ok)
     }
@@ -259,11 +263,11 @@ private fun LocationPermission(vm: SunViewModel, compact: Boolean = false) {
     ) {
         Text(
             if (compact) "Showing the last place. Allow location to update it."
-            else "The Sun tab uses your approximate location for sun times and the weather forecast.",
+            else "The Sun tab uses your location for sun times and the weather forecast.",
             style = if (compact) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
         )
         Row(Modifier.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = { launcher.launch(Manifest.permission.ACCESS_COARSE_LOCATION) }) { Text("Allow location") }
+            Button(onClick = { launcher.launch(LOCATION_PERMISSIONS) }) { Text("Allow location") }
             // Once refused, Android may not ask again; Settings is the way back.
             if (denied) {
                 TextButton(onClick = {

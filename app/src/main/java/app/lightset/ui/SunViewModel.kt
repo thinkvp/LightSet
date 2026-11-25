@@ -108,6 +108,7 @@ class SunViewModel(app: Application) : AndroidViewModel(app) {
 
     private var computeJob: Job? = null
     private var locateJob: Job? = null
+    private var locatePrecise: Boolean? = null
     private var fetchJob: Job? = null
     private var pinJob: Job? = null
 
@@ -190,6 +191,19 @@ class SunViewModel(app: Application) : AndroidViewModel(app) {
         recompute()
     }
 
+    /** The map's "my location" button: drops any pin and finds the phone with GPS. */
+    fun goToMyLocation() {
+        _state.update { it.copy(hasPermission = source.hasPermission()) }
+        if (_state.value.pin != null) clearPin()
+        if (!source.hasPermission()) return
+        // A quick (coarse) locate may be under way: this one supersedes it.
+        if (locatePrecise != true && locateJob?.isActive == true) {
+            locateJob?.cancel()
+            _state.update { it.copy(locating = false) }
+        }
+        locate(precise = true)
+    }
+
     /** Finds a place by name and drops the pin there. */
     fun search(query: String) {
         if (query.isBlank()) return
@@ -212,8 +226,9 @@ class SunViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearAlignment() = _state.update { it.copy(headingCorrection = 0.0, aligned = false) }
 
-    private fun locate(force: Boolean = false) {
+    private fun locate(force: Boolean = false, precise: Boolean = false) {
         if (locateJob?.isActive == true) return
+        locatePrecise = precise
         locateJob = viewModelScope.launch {
             if (!source.locationOn()) {
                 _state.update { it.copy(locationError = "Location is off on the phone") }
@@ -221,7 +236,7 @@ class SunViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             _state.update { it.copy(locating = true, locationError = null) }
-            val place = source.locate()
+            val place = source.locate(precise)
             _state.update {
                 it.copy(
                     locating = false,

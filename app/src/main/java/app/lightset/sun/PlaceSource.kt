@@ -46,6 +46,10 @@ class PlaceSource(private val context: Context) {
     fun hasPermission(): Boolean = listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
         .any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
 
+    /** Precise location allowed (on Android 12+ the user can grant only approximate, which is blurred to a few km). */
+    fun hasPrecise(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
     fun locationOn(): Boolean = lm != null && LocationManagerCompat.isLocationEnabled(lm)
 
     fun saved(): Place? {
@@ -64,33 +68,42 @@ class PlaceSource(private val context: Context) {
     }
 
     /**
-     * Where the phone is now: a recent fix if there is one, or a fresh one. Keeps the saved
-     * name when it hasn't moved far, so the geocoder is only asked when it has. Null if
+     * Where the phone is now: a recent fix if there is one, or a fresh one. With [precise]
+     * (and permission for it), a GPS fix unless there's a very recent accurate one. Keeps the
+     * saved name when it hasn't moved far, so the geocoder is only asked when it has. Null if
      * there's no permission or no fix.
      */
-    suspend fun locate(): Place? {
+    suspend fun locate(precise: Boolean = false): Place? {
         if (!hasPermission() || lm == null) return null
-        val loc = recent() ?: fresh() ?: return null
+        val loc = (if (precise && hasPrecise()) preciseFix() else recent() ?: fresh(QUICK)) ?: return null
         val old = saved()
         val name = if (old?.name != null && old.distanceKm(loc.latitude, loc.longitude) < 1.0) old.name
         else placeName(loc.latitude, loc.longitude)
         return Place(loc.latitude, loc.longitude, name, System.currentTimeMillis()).also(::save)
     }
 
-    /** The newest last-known fix from any provider, if it's under 10 minutes old. */
-    private fun recent(): Location? = try {
+    /**
+     * A fix good to a few metres: a last-known one from the past half minute if it's that
+     * accurate, else a new one from GPS. Indoors GPS may not get one, so then the usual way.
+     */
+    private suspend fun preciseFix(): Location? =
+        recent(maxAgeMs = 30_000, maxAccuracyM = 25f) ?: fresh(PRECISE, timeoutMs = 25_000) ?: recent() ?: fresh(QUICK)
+
+    /** The newest last-known fix from any provider, if it's recent enough (and accurate enough, if asked). */
+    private fun recent(maxAgeMs: Long = 10 * 60_000, maxAccuracyM: Float? = null): Location? = try {
         lm!!.getProviders(true).mapNotNull { lm.getLastKnownLocation(it) }
+            .filter { maxAccuracyM == null || (it.hasAccuracy() && it.accuracy <= maxAccuracyM) }
             .maxByOrNull { it.time }
-            ?.takeIf { System.currentTimeMillis() - it.time < 10 * 60_000 }
+            ?.takeIf { System.currentTimeMillis() - it.time < maxAgeMs }
     } catch (e: SecurityException) {
         null
     }
 
-    private suspend fun fresh(): Location? {
+    /** A new fix from the first of [providers] that's on. */
+    private suspend fun fresh(providers: List<String>, timeoutMs: Long = 20_000): Location? {
         val enabled = try { lm!!.getProviders(true) } catch (e: SecurityException) { return null }
-        val provider = listOf(LocationManager.NETWORK_PROVIDER, FUSED, LocationManager.GPS_PROVIDER)
-            .firstOrNull { it in enabled } ?: return null
-        return withTimeoutOrNull(20_000) {
+        val provider = providers.firstOrNull { it in enabled } ?: return null
+        return withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->
                 val cancel = CancellationSignal()
                 cont.invokeOnCancellation { cancel.cancel() }
@@ -173,6 +186,10 @@ class PlaceSource(private val context: Context) {
 
     private companion object {
         const val FUSED = "fused"
+        /** Quick and good enough for sun times: Wi-Fi and cell towers first. */
+        val QUICK = listOf(LocationManager.NETWORK_PROVIDER, FUSED, LocationManager.GPS_PROVIDER)
+        /** For putting the phone on the map: satellites first. */
+        val PRECISE = listOf(LocationManager.GPS_PROVIDER, FUSED)
         const val KEY_LAT = "lat"
         const val KEY_LON = "lon"
         const val KEY_NAME = "name"
