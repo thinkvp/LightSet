@@ -30,7 +30,8 @@ jobs:
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease -PbuildNumber=${{ github.run_number }}
+          # Tests first: a failure stops the release from being published.
+          ./gradlew testDebugUnitTest assembleRelease -PbuildNumber=${{ github.run_number }}
           mv app/build/outputs/apk/release/app-release.apk LightSet-0.1.${{ github.run_number }}.apk
 
       - name: Publish GitHub release
