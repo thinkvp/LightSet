@@ -17,6 +17,7 @@ import app.lightset.mesh.LightModel
 import app.lightset.mesh.MeshNode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +82,9 @@ class LightsViewModel(app: Application) : AndroidViewModel(app) {
                     try {
                         rig.set(u, s)
                         _state.update { it.copy(controlError = null) }
+                    } catch (e: TimeoutCancellationException) {
+                        // A timeout somewhere below, not this loop being stopped: it must keep running.
+                        _state.update { it.copy(controlError = "The light didn't answer") }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

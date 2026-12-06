@@ -29,6 +29,7 @@ import app.lightset.color.Matrix3
 import app.lightset.color.ProcessedColorModel
 import app.lightset.color.Xy
 import app.lightset.color.cctDuv
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -36,7 +37,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteOrder
 import java.util.concurrent.Executor
 import kotlin.coroutines.resume
@@ -68,7 +69,7 @@ class CameraMeter(context: Context) {
     private var session: CameraCaptureSession? = null
     private var reader: ImageReader? = null
     private var previewSurface: Surface? = null
-    private var images = Channel<Image>(Channel.UNLIMITED)
+    private var images = newImageChannel()
 
     private lateinit var chars: CameraCharacteristics
     private var colorModel: CameraColorModel? = null
@@ -139,19 +140,36 @@ class CameraMeter(context: Context) {
                 ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 4)
             }
         }
-        images = Channel(Channel.UNLIMITED)
+        images = newImageChannel()
         val channel = images
         newReader.setOnImageAvailableListener({ r ->
             r.acquireNextImage()?.let { img -> if (channel.trySend(img).isFailure) img.close() }
         }, handler)
         reader = newReader
 
-        val cam = openDevice(info.cameraId)
-        device = cam
-        val s = createSession(cam, listOf(preview, newReader.surface))
-        session = s
-        s.setRepeatingRequest(baseRequest(cam, preview).build(), null, handler)
+        var cam: CameraDevice? = null
+        try {
+            cam = openDevice(info.cameraId)
+            // close() doesn't wait for this to finish (see there), so it may have run meanwhile.
+            if (reader !== newReader) throw CancellationException("Camera closed while opening")
+            device = cam
+            val s = createSession(cam, listOf(preview, newReader.surface))
+            if (device !== cam) {
+                s.close()
+                throw CancellationException("Camera closed while opening")
+            }
+            session = s
+            s.setRepeatingRequest(baseRequest(cam, preview).build(), null, handler)
+        } catch (e: Throwable) {
+            // Don't leave the camera open (and its in-use dot showing) behind a failed start.
+            runCatching { cam?.close() }
+            if (reader === newReader) closeLocked()
+            throw e
+        }
     }
+
+    /** Frames from the reader. One that's never received (its capture was abandoned) is released. */
+    private fun newImageChannel() = Channel<Image>(Channel.UNLIMITED) { it.close() }
 
     fun close() {
         // Closing must not wait for an in-flight measurement; the measurement
@@ -321,7 +339,7 @@ class CameraMeter(context: Context) {
     private suspend fun captureFrame(
         s: CameraCaptureSession,
         request: CaptureRequest,
-    ): Pair<Image, TotalCaptureResult> = withTimeout(5000) {
+    ): Pair<Image, TotalCaptureResult> = withTimeoutOrNull(5000) {
         val done = CompletableDeferred<TotalCaptureResult>()
         s.capture(request, object : CameraCaptureSession.CaptureCallback() {
             override fun onCaptureCompleted(
@@ -348,7 +366,9 @@ class CameraMeter(context: Context) {
             image = images.receive()
         }
         image to result
-    }
+        // A plain exception, not withTimeout's CancellationException, which would end the
+        // caller's coroutine silently and leave the app looking busy.
+    } ?: throw IllegalStateException("The camera didn't deliver a frame")
 
     private class Patch(val rgb: DoubleArray, val level: Double, val clipped: Boolean)
 
@@ -477,7 +497,10 @@ class CameraMeter(context: Context) {
     private suspend fun openDevice(id: String): CameraDevice =
         suspendCancellableCoroutine { cont ->
             manager.openCamera(id, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) = cont.resume(camera)
+                override fun onOpened(camera: CameraDevice) {
+                    // Cancelled while it was opening: nobody is left to close it.
+                    if (cont.isActive) cont.resume(camera) else camera.close()
+                }
                 override fun onDisconnected(camera: CameraDevice) {
                     camera.close()
                     if (cont.isActive) cont.resumeWithException(IllegalStateException("Camera disconnected"))
@@ -497,9 +520,13 @@ class CameraMeter(context: Context) {
                 outputs.map { OutputConfiguration(it) },
                 executor,
                 object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) = cont.resume(session)
-                    override fun onConfigureFailed(session: CameraCaptureSession) =
-                        cont.resumeWithException(IllegalStateException("Camera session configuration failed"))
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        if (cont.isActive) cont.resume(session) else session.close()
+                    }
+
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (cont.isActive) cont.resumeWithException(IllegalStateException("Camera session configuration failed"))
+                    }
                 },
             )
             cam.createCaptureSession(config)

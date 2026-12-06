@@ -53,6 +53,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -142,7 +144,10 @@ internal fun SunCamera(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
     val lens = rememberCameraPreview()
     val orientation = remember { Orientation(context) }
     val readings = remember { orientation.readings() }
-    val reading by readings.collectAsStateWithLifecycle(initialValue = null)
+    // Read only where it's drawn (and in the compass chip), never here: it changes dozens of
+    // times a second, and reading it in this scope would recompose the whole view each time.
+    val reading = readings.collectAsStateWithLifecycle(initialValue = null)
+    val hasReading by remember { derivedStateOf { reading.value != null } }
     val declination = remember(place) { Orientation.declination(place.lat, place.lon) }
     LaunchedEffect(place) { orientation.expectedFieldUt = Orientation.fieldStrengthUt(place.lat, place.lon) }
     val icons = rememberOverlayIcons()
@@ -156,11 +161,10 @@ internal fun SunCamera(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
         // Clipped: the preview is scaled to fill, and would otherwise spill over the header.
         Box(Modifier.weight(1f).fillMaxWidth().clipToBounds()) {
             AndroidView(factory = { lens.view }, modifier = Modifier.fillMaxSize())
-            val r = reading
             val info = lens.info
-            if (r != null && info != null) {
+            if (hasReading && info != null) {
                 SkyOverlay(
-                    state, r, info, declination + state.headingCorrection, fmt, icons,
+                    state, reading, info, declination + state.headingCorrection, fmt, icons,
                     selected = selected, selectedTime = selectedTime, sunNow = sunNow.takeIf { state.date == state.today },
                     aligning = aligning,
                     onAligned = { tappedAz ->
@@ -173,7 +177,7 @@ internal fun SunCamera(state: SunUiState, vm: SunViewModel, fmt: TimeFormats) {
                 Text("Camera: $it", Modifier.align(Alignment.Center).padding(24.dp), color = WarnAmber)
             }
             CompassControls(
-                orientation.available, r, state.aligned, aligning,
+                orientation.available, reading, state.aligned, aligning,
                 canAlign = sunNow.altitude > 1,
                 onAlign = { aligning = !aligning },
                 onReset = vm::clearAlignment,
@@ -284,7 +288,7 @@ private fun rememberCameraPreview(): CameraPreviewState {
 @Composable
 private fun SkyOverlay(
     state: SunUiState,
-    reading: OrientationReading,
+    reading: State<OrientationReading?>,
     lens: LensInfo,
     headingShift: Double,
     fmt: TimeFormats,
@@ -306,11 +310,13 @@ private fun SkyOverlay(
         }
     } else Modifier
     Canvas(Modifier.fillMaxSize().then(tapModifier)) {
+        // Read here, in the draw pass, so a new orientation only redraws this canvas.
+        val orientation = reading.value ?: return@Canvas
         val focal = SkyProjection.focalPx(
             lens.focalMm, lens.sensorLongMm, lens.sensorShortMm, lens.streamLong, lens.streamShort,
             size.width.roundToInt(), size.height.roundToInt(),
         )
-        val proj = SkyProjection(reading.rotation, headingShift, focal, size.width / 2, size.height / 2)
+        val proj = SkyProjection(orientation.rotation, headingShift, focal, size.width / 2, size.height / 2)
         last[0] = proj
         drawHorizon(proj, measurer)
         drawTrack(proj, state.track)
@@ -497,7 +503,7 @@ private fun DrawScope.drawEdgeArrow(proj: SkyProjection, pos: SunPos, color: Col
 @Composable
 private fun CompassControls(
     available: Boolean,
-    reading: OrientationReading?,
+    reading: State<OrientationReading?>,
     aligned: Boolean,
     aligning: Boolean,
     canAlign: Boolean,
@@ -505,6 +511,9 @@ private fun CompassControls(
     onReset: () -> Unit,
     modifier: Modifier,
 ) {
+    // Only what the chip shows, so it recomposes when that changes, not on every reading.
+    val unreliable by remember { derivedStateOf { reading.value?.unreliable == true } }
+    val errorDeg by remember { derivedStateOf { reading.value?.headingErrorDeg?.takeIf { it >= 1f }?.roundToInt() } }
     Row(modifier, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (available && canAlign) {
             RoundButton(
@@ -522,9 +531,8 @@ private fun CompassControls(
         when {
             !available -> CompassChip(WarnAmber, "No compass")
             aligned || aligning -> Unit
-            reading?.unreliable == true -> CompassChip(WarnAmber, "Figure 8")
-            reading?.headingErrorDeg != null && reading.headingErrorDeg >= 1f ->
-                CompassChip(Color.White, "±${reading.headingErrorDeg.roundToInt()}°")
+            unreliable -> CompassChip(WarnAmber, "Figure 8")
+            errorDeg != null -> CompassChip(Color.White, "±$errorDeg°")
         }
     }
 }

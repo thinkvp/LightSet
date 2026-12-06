@@ -240,6 +240,9 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
                 for ((u, s) in map) {
                     try {
                         rig.set(u, s)
+                    } catch (e: TimeoutCancellationException) {
+                        // A timeout somewhere below, not this loop being stopped: it must keep running.
+                        _state.update { it.copy(error = "Light: it didn't answer") }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -336,8 +339,11 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.busy || _state.value.live) return
         viewModelScope.launch {
             _state.update { it.copy(measuring = true) }
-            takeReading(frames = 4)
-            _state.update { it.copy(measuring = false) }
+            try {
+                takeReading(frames = 4)
+            } finally {
+                _state.update { it.copy(measuring = false) }
+            }
         }
     }
 
@@ -347,9 +353,18 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(live = on) }
         if (!on) return
         liveJob = viewModelScope.launch {
-            while (isActive) {
-                takeReading(frames = 2)
-                delay(200)
+            val job = coroutineContext[Job]
+            try {
+                while (isActive) {
+                    takeReading(frames = 2)
+                    delay(200)
+                }
+            } finally {
+                // Ended by itself rather than by setLive: don't leave the Live badge on with nothing reading.
+                if (liveJob === job) {
+                    liveJob = null
+                    _state.update { it.copy(live = false) }
+                }
             }
         }
     }
@@ -554,14 +569,21 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.busy) return
         viewModelScope.launch {
             _state.update { it.copy(measuring = true) }
-            val r = takeCameraReading(frames = 6)
-            val ref = if (r != null && _state.value.im150Connected) {
-                try {
-                    cctDuv(im150.next().xy)
-                } catch (e: TimeoutCancellationException) {
-                    null
-                }
-            } else null
+            val r: Reading?
+            val ref: CctDuv?
+            try {
+                r = takeCameraReading(frames = 6)
+                ref = if (r != null && _state.value.im150Connected) {
+                    try {
+                        cctDuv(im150.next().xy)
+                    } catch (e: TimeoutCancellationException) {
+                        null
+                    }
+                } else null
+            } catch (e: Throwable) {
+                _state.update { it.copy(measuring = false) }
+                throw e
+            }
             _state.update { s ->
                 val cur = s.calSession ?: return@update s.copy(measuring = false)
                 if (r == null) return@update s.copy(measuring = false)
@@ -691,23 +713,26 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         runTask("Calibrating meter with ${node.name}", allowed = s.canAutoCalibrate) {
             line("Hold the card in the light; it will step through ${CALIBRATION_TARGETS.size} colour temps")
             if (reference != null) line("The IM150's readings are the targets: keep it beside the card, facing the light")
-            val ambient = lockAndReadAmbient(node.unicast, LightSetting(5600, 0), listOfNotNull(camera, reference))
-                ?: return@runTask
             val points = mutableListOf<CalPoint>()
             val settle = mutableMapOf<Double, Settle>()
             var minShare = 1.0
-            for (k in CALIBRATION_TARGETS) {
-                progress(CALIBRATION_TARGETS.indexOf(k).toFloat() / CALIBRATION_TARGETS.size)
-                rig.apply(node.unicast, LightSetting(k.toInt(), 0))
-                val m = readLight(camera, ambient[0], calibrated = false) ?: return@runTask
-                val ref = reference?.let { readLight(it, ambient[1]) ?: return@runTask }
-                points += CalPoint(ref?.c?.cct ?: k, m.c, targetDuv = ref?.c?.duv ?: 0.0, setKelvin = k)
-                settle[k] = m.settle
-                minShare = minOf(minShare, m.share)
-                line("%,d K → read %s%s  (light %.0f%% of the card)  %s".format(
-                    k.toInt(), fmt(m.c), ref?.let { ", IM150 ${fmt(it.c)}" } ?: "", m.share * 100, fmtSettle(m.settle)))
+            val read = restoringLight(node.unicast, start) {
+                val ambient = lockAndReadAmbient(node.unicast, LightSetting(5600, 0), listOfNotNull(camera, reference))
+                    ?: return@restoringLight false
+                for (k in CALIBRATION_TARGETS) {
+                    progress(CALIBRATION_TARGETS.indexOf(k).toFloat() / CALIBRATION_TARGETS.size)
+                    rig.apply(node.unicast, LightSetting(k.toInt(), 0))
+                    val m = readLight(camera, ambient[0], calibrated = false) ?: return@restoringLight false
+                    val ref = reference?.let { readLight(it, ambient[1]) ?: return@restoringLight false }
+                    points += CalPoint(ref?.c?.cct ?: k, m.c, targetDuv = ref?.c?.duv ?: 0.0, setKelvin = k)
+                    settle[k] = m.settle
+                    minShare = minOf(minShare, m.share)
+                    line("%,d K → read %s%s  (light %.0f%% of the card)  %s".format(
+                        k.toInt(), fmt(m.c), ref?.let { ", IM150 ${fmt(it.c)}" } ?: "", m.share * 100, fmtSettle(m.settle)))
+                }
+                true
             }
-            rig.set(node.unicast, start)
+            if (!read) return@runTask
             try {
                 val cal = Calibration(points, source = node.name + if (reference != null) " + IM150" else "")
                 val warnings = buildList {
@@ -737,15 +762,31 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         val node = _state.value.selectedNode ?: return
         val probe = Probe(im150 = _state.value.meter == ColourMeter.IM150)
         runTask("G/M response of ${node.name} at ${start.cct} K") {
-            val ambient = lockAndReadAmbient(node.unicast, LightSetting(start.cct, 0), listOf(probe))?.single()
-                ?: return@runTask
-            for (g in listOf(0, node.model.limits.gmMin, node.model.limits.gmMax)) {
-                rig.apply(node.unicast, LightSetting(start.cct, g))
-                val m = readLight(probe, ambient) ?: return@runTask
-                line("G/M %+4d → %s  %s".format(g, fmt(m.c), fmtSettle(m.settle)))
+            val read = restoringLight(node.unicast, start) {
+                val ambient = lockAndReadAmbient(node.unicast, LightSetting(start.cct, 0), listOf(probe))?.single()
+                    ?: return@restoringLight false
+                for (g in listOf(0, node.model.limits.gmMin, node.model.limits.gmMax)) {
+                    rig.apply(node.unicast, LightSetting(start.cct, g))
+                    val m = readLight(probe, ambient) ?: return@restoringLight false
+                    line("G/M %+4d → %s  %s".format(g, fmt(m.c), fmtSettle(m.settle)))
+                }
+                true
             }
-            rig.set(node.unicast, start)
-            finish(true, "Done — ${node.name} restored")
+            if (read) finish(true, "Done — ${node.name} restored")
+        }
+    }
+
+    /**
+     * Runs [block], which changes the light's settings to measure it, then puts the light
+     * back to [start] however it ends: finished, failed or stopped part way.
+     */
+    private suspend fun <T> restoringLight(unicast: Int, start: LightRig.LightState, block: suspend () -> T): T {
+        try {
+            return block()
+        } finally {
+            withContext(NonCancellable) {
+                if (runCatching { rig.set(unicast, start) }.isFailure) line("Couldn't put the light back to its settings")
+            }
         }
     }
 
@@ -857,7 +898,13 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         for (p in probes) if (!p.prepare()) return null
         val lit = probes.map { it.sample() }
         rig.lightOff(unicast)
-        val ambient = probes.mapIndexed { i, p -> readAmbient(p, lit[i]) }
+        val ambient = try {
+            probes.mapIndexed { i, p -> readAmbient(p, lit[i]) }
+        } catch (e: Throwable) {
+            // Don't leave the light dark (with the app showing it on) if the reading fails.
+            withContext(NonCancellable) { runCatching { rig.restore(unicast) } }
+            throw e
+        }
         rig.restore(unicast)
         line(if (probes.any { !it.im150 }) "Exposure locked; ambient measured with the light off"
             else "Ambient measured with the light off")

@@ -56,7 +56,7 @@ class SceneStore(context: Context) {
 
     fun load(): List<Scene> {
         val raw = prefs.getString(KEY_LIST, null) ?: return emptyList()
-        val arr = JSONArray(raw)
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
         return (0 until arr.length()).mapNotNull { runCatching { Scene.fromJson(arr.getJSONObject(it)) }.getOrNull() }
     }
 

@@ -54,8 +54,9 @@ class ReferenceStore(context: Context) {
 
     fun load(): List<Reference> {
         val raw = prefs.getString(KEY_LIST, null) ?: return emptyList()
-        val arr = JSONArray(raw)
-        return (0 until arr.length()).map { Reference.fromJson(arr.getJSONObject(it)) }
+        // An entry that can't be read is left out rather than stopping the app from starting.
+        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { runCatching { Reference.fromJson(arr.getJSONObject(it)) }.getOrNull() }
     }
 
     fun save(list: List<Reference>) {

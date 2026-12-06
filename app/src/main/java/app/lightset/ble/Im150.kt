@@ -143,10 +143,14 @@ class Im150(private val app: Application) {
         check(adapter.isEnabled) { "Bluetooth is off" }
         val addr = scan(adapter) ?: address?.takeIf { BluetoothAdapter.checkBluetoothAddress(it) }
             ?: error("IM150 not found")
-        val c = GattClient.connect(app, adapter.getRemoteDevice(addr), ::onNotify, onDisconnect = {
-            _status.value = Status.SEARCHING
-            wake.trySend(Unit)
-        })
+        val c = try {
+            GattClient.connect(app, adapter.getRemoteDevice(addr), ::onNotify, onDisconnect = {
+                _status.value = Status.SEARCHING
+                wake.trySend(Unit)
+            })
+        } catch (e: GattClient.ConnectTimeout) {
+            error("IM150 not found")
+        }
         try {
             c.discoverServices()
             val svc = c.services.firstOrNull { it.uuid == Im150Protocol.SERVICE } ?: error("That isn't an IM150")

@@ -27,6 +27,8 @@ class NanliteMeshLink(
     private val src: Int,
     private val appKeys: Map<String, ByteArray>,
     private val log: (String) -> Unit,
+    /** The next mesh sequence number for [src]; see [SequenceNumbers]. */
+    private val nextSeq: () -> Int,
     private val onDisconnect: () -> Unit = {},
     /** Device key of the node at an address, for configuration messages. */
     private val deviceKeys: (Int) -> ByteArray? = { null },
@@ -40,7 +42,6 @@ class NanliteMeshLink(
 
     /** Configuration requests awaiting a reply: (node, reply opcode) → params. */
     private val configWaiting = ConcurrentHashMap<Pair<Int, String>, CompletableDeferred<ByteArray>>()
-    private val prefs = context.getSharedPreferences("mesh", Context.MODE_PRIVATE)
     private var client: GattClient? = null
     private var dataIn: BluetoothGattCharacteristic? = null
     private val waiting = ConcurrentHashMap<Int, CompletableDeferred<NanliteProtocol.Packet>>()
@@ -51,10 +52,10 @@ class NanliteMeshLink(
 
     val connected: Boolean get() = client?.isConnected == true
 
-    suspend fun connect(device: BluetoothDevice) {
+    suspend fun connect(device: BluetoothDevice, timeoutMs: Long = GattClient.CONNECT_TIMEOUT_MS) {
         log("Connecting to ${device.address}…")
         val c = GattClient.connect(context, device, onNotify = { uuid, bytes -> onNotify(uuid, bytes) },
-            onDisconnect = { log("Disconnected"); onDisconnect() })
+            onDisconnect = { log("Disconnected"); onDisconnect() }, timeoutMs = timeoutMs)
         client = c
         val mtu = c.requestMtu(69)
         log("MTU $mtu")
@@ -79,16 +80,22 @@ class NanliteMeshLink(
     suspend fun request(dst: Int, flags: Int, group: Int, param: Int, data: ByteArray, await: Boolean): NanliteProtocol.Packet? {
         require(data.size == 4)
         nanliteSeq = (nanliteSeq % 255) + 1
-        val payload = byteArrayOf(nanliteSeq.toByte(), flags.toByte(), group.toByte(), param.toByte()) + data
+        // Kept in a local: another request may move nanliteSeq on while this one waits.
+        val packetSeq = nanliteSeq
+        val payload = byteArrayOf(packetSeq.toByte(), flags.toByte(), group.toByte(), param.toByte()) + data
         val reply = CompletableDeferred<NanliteProtocol.Packet>()
-        if (await) waiting[nanliteSeq] = reply
+        if (await) waiting[packetSeq] = reply
         val msg = MeshAccess.vendorOpcode(0x01, COMPANY_ID) + payload
         val key = appKeys.getValue(sendKey)
         val seq = nextSeq()
         log("→ [%s seq %d] %s".format(sendKey, seq, msg.hex()))
         sendProxy(MeshAccess.PROXY_TYPE_NETWORK, access.encodeAccess(key, seq, src, dst, ttl = 5, access = msg))
         if (!await) return null
-        return withTimeoutOrNull(2500) { reply.await() }.also { waiting.remove(nanliteSeq) }
+        return try {
+            withTimeoutOrNull(2500) { reply.await() }
+        } finally {
+            waiting.remove(packetSeq)
+        }
     }
 
     /**
@@ -102,7 +109,7 @@ class NanliteMeshLink(
         val pdus = if (msg.size <= 11) {
             listOf(access.encodeAccess(key, nextSeq(), src, dst, ttl = 5, access = msg))
         } else {
-            access.encodeSegmented(key, ::nextSeq, src, dst, ttl = 5, access = msg)
+            access.encodeSegmented(key, nextSeq, src, dst, ttl = 5, access = msg)
         }
         log("→ [%s, %d seg] %s".format(sendKey, pdus.size, msg.hex()))
         for (p in pdus) {
@@ -124,15 +131,18 @@ class NanliteMeshLink(
             val pdus = if (msg.size <= 11) {
                 listOf(access.encodeAccess(devKey, nextSeq(), src, dst, ttl = 5, access = msg, deviceKey = true))
             } else {
-                access.encodeSegmented(devKey, ::nextSeq, src, dst, ttl = 5, access = msg, deviceKey = true)
+                access.encodeSegmented(devKey, nextSeq, src, dst, ttl = 5, access = msg, deviceKey = true)
             }
             log("→ [device, %d seg] to %04x %s".format(pdus.size, dst, msg.hex()))
             for (p in pdus) {
                 sendProxy(MeshAccess.PROXY_TYPE_NETWORK, p)
                 kotlinx.coroutines.delay(15)
             }
-            val r = withTimeoutOrNull(4000) { reply.await() }
-            configWaiting.remove(key)
+            val r = try {
+                withTimeoutOrNull(4000) { reply.await() }
+            } finally {
+                configWaiting.remove(key, reply)
+            }
             if (r != null) return r
         }
         return null
@@ -152,13 +162,6 @@ class NanliteMeshLink(
         val frame = MeshAccess.proxyPdu(type, pdu)
         check(frame.size <= c.mtu - 3) { "MTU ${c.mtu} too small for ${frame.size}-byte proxy PDU" }
         c.write(checkNotNull(dataIn), frame, noResponse = true)
-    }
-
-    private fun nextSeq(): Int {
-        val key = "seq_%04x".format(src)
-        val s = prefs.getInt(key, 1)
-        prefs.edit().putInt(key, s + 1).commit()
-        return s
     }
 
     private fun onNotify(uuid: UUID, bytes: ByteArray) {
@@ -185,6 +188,7 @@ class NanliteMeshLink(
                     return
                 }
                 log("← [%s] from %04x: %s".format(a.keyName, a.src, a.payload.hex()))
+                if (a.payload.isEmpty()) return
                 if (a.keyName == "device") {
                     // Opcodes are 1 byte (0x00–0x7E) or 2 bytes (0x80–0xBF first byte).
                     val opLen = if (a.payload[0].toInt() and 0x80 != 0) 2 else 1

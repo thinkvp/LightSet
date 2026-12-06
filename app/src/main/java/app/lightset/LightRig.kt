@@ -10,6 +10,7 @@ import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.os.ParcelUuid
 import android.util.Log
+import app.lightset.ble.GattClient
 import app.lightset.ble.Im150
 import app.lightset.ble.NanliteProtocol
 import app.lightset.color.LightSetting
@@ -18,6 +19,7 @@ import app.lightset.mesh.MeshNode
 import app.lightset.mesh.MeshStore
 import app.lightset.mesh.NanliteMeshLink
 import app.lightset.mesh.Provisioner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,6 +46,13 @@ class LightSetApp : Application() {
 @SuppressLint("MissingPermission")
 class LightRig(private val app: Application) {
     enum class Status { OFFLINE, CONNECTING, ONLINE }
+
+    /**
+     * No connection into the network could be made (Bluetooth off, no light answering).
+     * Deliberately not an IllegalStateException, which [send] takes to mean a connection
+     * that was up has died and is worth one reconnect.
+     */
+    class LinkUnavailable(message: String, cause: Throwable? = null) : Exception(message, cause)
     enum class Mode { CCT, HSI }
 
     /**
@@ -130,7 +139,7 @@ class LightRig(private val app: Application) {
         while (true) {
             val now = checkNow
             checkNow = false
-            if (!connected && _status.value != Status.CONNECTING) runCatching { link() }
+            if (!connected && _status.value != Status.CONNECTING) connectQuietly()
             if (connected && (now || System.currentTimeMillis() - lastPing > PING_INTERVAL_MS)) {
                 pingAll()
                 lastPing = System.currentTimeMillis()
@@ -158,10 +167,23 @@ class LightRig(private val app: Application) {
         refresh()
     }
 
-    suspend fun reconnect() {
-        runCatching { link() }
+    suspend fun reconnect() = connectQuietly()
+
+    /** Connects if it can; a failure is left in [lastError] for the UI. */
+    private suspend fun connectQuietly() {
+        try {
+            link()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Already in lastError.
+        }
     }
 
+    /**
+     * The connection into the network, made now if there isn't one.
+     * @throws LinkUnavailable if it can't be made.
+     */
     suspend fun link(): NanliteMeshLink = lock.withLock {
         _connectAllowed.value = true
         link?.let { l ->
@@ -182,14 +204,16 @@ class LightRig(private val app: Application) {
 
     private suspend fun connectLocked(): NanliteMeshLink {
         val adapter = app.getSystemService(BluetoothManager::class.java)?.adapter
-        try {
-            checkNotNull(adapter) { "No Bluetooth" }
-            check(adapter.isEnabled) { "Bluetooth is off" }
-            check(_nodes.value.isNotEmpty()) { "No lights added yet" }
-        } catch (e: Exception) {
+        val problem = when {
+            adapter == null -> "No Bluetooth"
+            !adapter.isEnabled -> "Bluetooth is off"
+            _nodes.value.isEmpty() -> "No lights added yet"
+            else -> null
+        }
+        if (adapter == null || problem != null) {
             _status.value = Status.OFFLINE
-            _lastError.value = e.message
-            throw e
+            _lastError.value = problem
+            throw LinkUnavailable(problem ?: "No Bluetooth")
         }
         // Lights that are switched on advertise the proxy service: try those first
         // (nearest first, the last one used ahead), then the rest, and the one that
@@ -203,16 +227,26 @@ class LightRig(private val app: Application) {
         if (seen.isNotEmpty()) log("Advertising: ${seen.entries.joinToString { "${it.key} ${it.value} dBm" }}")
         var failure: Throwable? = null
         for (address in candidates) {
+            var mine: NanliteMeshLink? = null
             val l = NanliteMeshLink(app, mesh.netKey, mesh.ivIndex, mesh.ourAddress, DEFAULT_KEYS, ::log,
+                nextSeq = mesh.sequence::next,
                 onDisconnect = {
-                    _status.value = Status.OFFLINE
-                    _reachable.value = emptySet()
-                    droppedAddress = address
-                    wake.trySend(Unit)
+                    // Only the connection in use: a late callback from one that was tried and
+                    // dropped mustn't mark a working one offline.
+                    if (link === mine) {
+                        _status.value = Status.OFFLINE
+                        _reachable.value = emptySet()
+                        droppedAddress = address
+                        wake.trySend(Unit)
+                    }
                 },
                 deviceKeys = { u -> deviceKey(u) })
+            mine = l
             try {
-                l.connect(adapter!!.getRemoteDevice(address))
+                // A light that's on and in range connects within a second or two. One the
+                // scan didn't see is probably off, so it gets a shorter wait: with several
+                // lights off, the full wait for each would hold up finding one just turned on.
+                l.connect(adapter.getRemoteDevice(address), if (address in seen) GattClient.CONNECT_TIMEOUT_MS else UNSEEN_CONNECT_MS)
                 link = l
                 sentMode.clear()
                 droppedAddress = null
@@ -222,16 +256,21 @@ class LightRig(private val app: Application) {
                 _status.value = Status.ONLINE
                 _lastError.value = null
                 return l
-            } catch (e: Throwable) {
+            } catch (e: CancellationException) {
+                // The app went to the background, or the caller was stopped: don't go on to the next light.
+                l.close()
+                throw e
+            } catch (e: Exception) {
                 l.close()
                 failure = e
             }
         }
         _status.value = Status.OFFLINE
-        _lastError.value = if (failure is kotlinx.coroutines.TimeoutCancellationException) {
+        val message = if (failure is GattClient.ConnectTimeout) {
             if (candidates.size == 1) "Light not found — is it on?" else "No lights found — are they on?"
-        } else failure?.message
-        throw failure ?: IllegalStateException("Couldn't connect")
+        } else failure?.message ?: "Couldn't connect"
+        _lastError.value = message
+        throw LinkUnavailable(message, failure)
     }
 
     /**
@@ -281,12 +320,17 @@ class LightRig(private val app: Application) {
             // Lights we added answer Config Default TTL Get (device key); not every
             // model answers Nanlite reads (the PavoTube acts on writes but stays silent).
             val dk = deviceKey(n.unicast)
-            val reply = runCatching {
+            val reply = try {
                 withTimeoutOrNull(5000) {
                     if (dk != null) l.configRequest(n.unicast, dk, byteArrayOf(0x80.toByte(), 0x0C), byteArrayOf(0x80.toByte(), 0x0E))
                     else l.read(n.unicast, NanliteProtocol.Param.CCT.id)
                 }
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                // Stopped part way (the app went to the background): that's not the light failing to answer.
+                throw e
+            } catch (e: Exception) {
+                null
+            }
             if (reply != null) ok += n.unicast
             else if (n == proxy && dk != null) {
                 log("${n.name} isn't answering; reconnecting")
@@ -305,6 +349,10 @@ class LightRig(private val app: Application) {
     suspend fun addLight(device: BluetoothDevice, name: String, progress: (String) -> Unit): MeshNode {
         val unicast = mesh.nextUnicast()
         val result = Provisioner(app, ::log).provision(device, mesh.netKey, mesh.ivIndex, unicast, progress)
+        // A light with several elements takes that many addresses in a row.
+        mesh.reserve(unicast + result.elements - 1)
+        // Start from defaults, not whatever an earlier light at this address was left on.
+        forgetState(unicast)
         val node = MeshNode(
             unicast = unicast,
             name = name,
@@ -312,15 +360,24 @@ class LightRig(private val app: Application) {
             address = device.address,
             deviceKey = result.deviceKey.joinToString("") { "%02x".format(it) },
         )
-        val list = _nodes.value.filterNot { it.address == node.address } + node
+        // The same light joining again (after a Bluetooth reset) replaces its old entry.
+        val replaced = _nodes.value.filter { it.address == node.address }
+        val list = _nodes.value - replaced.toSet() + node
         mesh.save(list)
         _nodes.value = list
-        _states.update { it + (unicast to loadState(unicast)) }
+        replaced.forEach { forgetState(it.unicast) }
+        _states.update { it - replaced.map { n -> n.unicast }.toSet() + (unicast to loadState(unicast)) }
         log("Added ${node.name} at %04x".format(unicast))
         // Give it a moment to restart as a network member, then set it up for control.
         progress("Setting up…")
         delay(2500)
-        runCatching { configure(unicast) }.onSuccess(progress).onFailure { progress("Set-up: ${it.message}") }
+        try {
+            progress(configure(unicast))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            progress("Set-up: ${e.message}")
+        }
         return node
     }
 
@@ -382,6 +439,15 @@ class LightRig(private val app: Application) {
         mesh.save(list)
         _nodes.value = list
         _states.update { it - unicast }
+        forgetState(unicast)
+    }
+
+    /** Drops what's stored for an address, so nothing of one light carries over to another. */
+    private fun forgetState(unicast: Int) {
+        sentMode.remove(unicast)
+        prefs.edit().apply {
+            for (k in listOf("b", "cct", "gm", "mode", "hue", "sat", "on")) remove("${k}_$unicast")
+        }.apply()
     }
 
     /** Puts the lights in this order (by address); any not listed keep their place at the end. */
@@ -420,6 +486,10 @@ class LightRig(private val app: Application) {
     private suspend fun send(unicast: Int, s: LightState, remember: Boolean = true) {
         try {
             write(unicast, s)
+        } catch (e: CancellationException) {
+            // Stopped part way (a task's Stop button, leaving the tab). A CancellationException
+            // is an IllegalStateException too, so without this it would count as a dead link below.
+            throw e
         } catch (e: IllegalStateException) {
             // Link died mid-send: reconnect once and resend the whole state.
             log("Send failed (${e.message}); reconnecting")
@@ -499,6 +569,8 @@ class LightRig(private val app: Application) {
         const val WRITE_GAP_MS = 60L
         const val PING_INTERVAL_MS = 10_000L
         const val SCAN_MS = 1500L
+        /** How long to wait for a light the scan didn't see to connect. */
+        const val UNSEEN_CONNECT_MS = 6000L
         const val PROXY_UUID = "00001828-0000-1000-8000-00805f9b34fb"
         val DEFAULT_KEYS = linkedMapOf("default" to NanliteMeshLink.NANLITE_DEFAULT_APP_KEY)
     }

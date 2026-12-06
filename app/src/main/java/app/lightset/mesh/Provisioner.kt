@@ -6,7 +6,7 @@ import android.content.Context
 import app.lightset.ble.GattClient
 import app.lightset.ble.hex
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -65,7 +65,8 @@ class Provisioner(private val context: Context, private val log: (String) -> Uni
             }
 
             suspend fun expect(type: Int): ByteArray {
-                val pdu = withTimeout(15_000) { inbox.receive() }
+                val pdu = withTimeoutOrNull(15_000) { inbox.receive() }
+                    ?: error("The light stopped answering — reset its Bluetooth and try again")
                 log("prov ← ${pdu.hex()}")
                 val t = pdu[0].toInt() and 0xFF
                 if (t == Provisioning.FAILED) {

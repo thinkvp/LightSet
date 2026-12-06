@@ -72,25 +72,42 @@ class MeshStore(context: Context) {
     /** Our own unicast address as the controlling app. */
     val ourAddress: Int = 0x0010
 
+    /** The lights. An entry that can't be read is left out rather than stopping the app from starting. */
     fun nodes(): List<MeshNode> {
         val raw = prefs.getString(KEY_NODES, null)
             ?: return emptyList()
-        val a = JSONArray(raw)
-        return (0 until a.length()).map { MeshNode.fromJson(a.getJSONObject(it)) }
+        val a = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        return (0 until a.length()).mapNotNull { runCatching { MeshNode.fromJson(a.getJSONObject(it)) }.getOrNull() }
     }
 
     fun save(nodes: List<MeshNode>) {
         val a = JSONArray()
         nodes.forEach { a.put(it.toJson()) }
         prefs.edit().putString(KEY_NODES, a.toString()).apply()
+        nodes.maxOfOrNull { it.unicast }?.let(::reserve)
+    }
+
+    /** The highest address any light has had, including lights since removed. */
+    private val highestUnicast: Int
+        get() = maxOf(prefs.getInt(KEY_HIGHEST, 0), nodes().maxOfOrNull { it.unicast } ?: 0)
+
+    /** Marks addresses up to [unicast] as used, so they're never given to another light. */
+    fun reserve(unicast: Int) {
+        if (unicast > prefs.getInt(KEY_HIGHEST, 0)) prefs.edit().putInt(KEY_HIGHEST, unicast).apply()
     }
 
     /** Next free unicast address for a light with [elements] elements. */
-    fun nextUnicast(elements: Int = 1): Int {
-        val used = nodes().maxOfOrNull { it.unicast } ?: 0x0002
-        val next = maxOf(used + 1, 0x0003)
-        // Don't overlap our own address.
-        return if (next <= ourAddress && next + elements - 1 >= ourAddress) ourAddress + 1 else next
+    fun nextUnicast(elements: Int = 1): Int = MeshAddresses.next(highestUnicast, ourAddress, elements)
+
+    /**
+     * Sequence numbers for messages from [ourAddress]. One instance for the life of the
+     * app, shared by every connection. The key and its meaning (the next number free to
+     * use) are as older versions stored it, so numbers carry on from where they were.
+     */
+    val sequence = context.getSharedPreferences("mesh", Context.MODE_PRIVATE).let { p ->
+        val key = "seq_%04x".format(ourAddress)
+        // commit, not apply: the block must be on disk before any of it is used.
+        SequenceNumbers(load = { p.getInt(key, 1) }, store = { p.edit().putInt(key, it).commit() })
     }
 
     private fun unhex(s: String) = ByteArray(s.length / 2) { s.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
@@ -99,5 +116,6 @@ class MeshStore(context: Context) {
         const val KEY_NET = "net_key"
         const val KEY_IV = "iv_index"
         const val KEY_NODES = "nodes"
+        const val KEY_HIGHEST = "highest_unicast"
     }
 }

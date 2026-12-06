@@ -8,12 +8,13 @@ import android.bluetooth.BluetoothGattCharacteristic
 import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
 import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
@@ -107,7 +108,7 @@ class GattClient private constructor(
         val value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
         val status = op {
             if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeDescriptor(cccd, value) == BluetoothGatt.GATT_SUCCESS
+                gatt.writeDescriptor(cccd, value) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 cccd.value = value
@@ -139,7 +140,7 @@ class GattClient private constructor(
         else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         val status = op {
             if (Build.VERSION.SDK_INT >= 33) {
-                gatt.writeCharacteristic(c, bytes, type) == BluetoothGatt.GATT_SUCCESS
+                gatt.writeCharacteristic(c, bytes, type) == BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 c.value = bytes
@@ -163,25 +164,33 @@ class GattClient private constructor(
         pending = d
         try {
             check(start()) { "Bluetooth busy or not connected" }
-            withTimeout(5000) { d.await() }
+            // A plain exception, not withTimeout's: that one is a CancellationException, which
+            // callers rethrow as "this coroutine was cancelled" and so stop for good.
+            withTimeoutOrNull(OP_TIMEOUT_MS) { d.await() } ?: throw IllegalStateException("No answer over Bluetooth")
         } finally {
             pending = null
         }
     }
 
+    /** The device didn't connect in time: most likely it's off or out of range. */
+    class ConnectTimeout : Exception("Timed out connecting")
+
     companion object {
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        const val CONNECT_TIMEOUT_MS = 15_000L
+        private const val OP_TIMEOUT_MS = 5000L
 
         suspend fun connect(
             context: Context,
             device: BluetoothDevice,
             onNotify: (UUID, ByteArray) -> Unit,
             onDisconnect: () -> Unit = {},
+            timeoutMs: Long = CONNECT_TIMEOUT_MS,
         ): GattClient {
             val client = GattClient(onNotify, onDisconnect)
             client.gatt = device.connectGatt(context, false, client.callback, BluetoothDevice.TRANSPORT_LE)
             try {
-                withTimeout(15000) { client.connected.await() }
+                withTimeoutOrNull(timeoutMs) { client.connected.await() } ?: throw ConnectTimeout()
             } catch (e: Throwable) {
                 client.close()
                 throw e
