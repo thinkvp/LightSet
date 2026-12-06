@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android 12+: what cloud backup and phone-to-phone transfer may copy.
+  The mesh network stays on the phone that made it. Its key and the lights' device keys
+  shouldn't sit in a cloud backup, and a restored copy would carry an old message sequence
+  number, which the lights would reject as replays, so they'd look offline with nothing to
+  say why. A new install starts a new network and the lights are added again.
+  Scenes go by light address, so they stay behind with the network.
+-->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="mesh_net.xml" />
+        <exclude domain="sharedpref" path="mesh.xml" />
+        <exclude domain="sharedpref" path="rig.xml" />
+        <exclude domain="sharedpref" path="scenes.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="mesh_net.xml" />
+        <exclude domain="sharedpref" path="mesh.xml" />
+        <exclude domain="sharedpref" path="rig.xml" />
+        <exclude domain="sharedpref" path="scenes.xml" />
+    </device-transfer>
+</data-extraction-rules>

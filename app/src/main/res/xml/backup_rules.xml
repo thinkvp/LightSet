@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 11 and older: the same exclusions as data_extraction_rules.xml (see there for why). -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="mesh_net.xml" />
+    <exclude domain="sharedpref" path="mesh.xml" />
+    <exclude domain="sharedpref" path="rig.xml" />
+    <exclude domain="sharedpref" path="scenes.xml" />
+</full-backup-content>

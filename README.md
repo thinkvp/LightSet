@@ -107,4 +107,7 @@ Install on a USB-connected phone with USB debugging enabled:
 /f/AndroidTools/sdk/platform-tools/adb.exe install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Each install makes its own random mesh network key, stored on the phone.
+Each install makes its own random mesh network key, stored on the phone. The network (its
+key, the lights and scenes) is left out of Android's backup, so a reinstall or a new phone
+starts a new one: reset each light's Bluetooth and add it again. References and the meter
+calibration are backed up.
