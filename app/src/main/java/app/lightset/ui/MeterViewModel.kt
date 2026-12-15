@@ -410,9 +410,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         setLive(false)
         taskJob = viewModelScope.launch {
             _state.update { it.copy(measuring = true, settingAmbient = true, error = null) }
-            val on = rig.nodes.value.filter { rig.state(it.unicast).on }
-            val reachable = _state.value.reachable
-            val off = on.filter { it.unicast in reachable }
+            val off = lightsToSwitchOff(except = null)
             val failed = mutableListOf<MeshNode>()
             try {
                 for (n in off) {
@@ -806,9 +804,7 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
         setLive(false)
         taskJob = viewModelScope.launch {
             _state.update { it.copy(task = TaskUi(title), measuring = true) }
-            // Only lights that are connected: offline ones can't be reached (or seen) anyway.
-            val reachable = _state.value.reachable
-            val others = rig.nodes.value.filter { it.unicast != target() && rig.state(it.unicast).on && it.unicast in reachable }
+            val others = lightsToSwitchOff(except = target())
             try {
                 switchOff(others)
                 block()
@@ -826,6 +822,20 @@ class MeterViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(measuring = false) }
             }
         }
+    }
+
+    /**
+     * The lights to switch off so the meter sees only the room (or only the light being
+     * worked on): every one that's on, other than [except], while there's a connection.
+     * Not just those shown online: a light only shows online once it has answered a
+     * check, and right after connecting that's the one connected to, so a light that was
+     * plainly on would be left on and read as part of the room. Sending to a light
+     * that's out of reach costs nothing. With no connection none are tried, as each
+     * would wait to connect first.
+     */
+    private fun lightsToSwitchOff(except: Int?): List<MeshNode> {
+        if (!rig.connected) return emptyList()
+        return rig.nodes.value.filter { it.unicast != except && rig.state(it.unicast).on }
     }
 
     private suspend fun switchOff(lights: List<MeshNode>) {

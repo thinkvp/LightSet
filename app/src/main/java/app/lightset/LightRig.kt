@@ -243,10 +243,10 @@ class LightRig(private val app: Application) {
                 deviceKeys = { u -> deviceKey(u) })
             mine = l
             try {
-                // A light that's on and in range connects within a second or two. One the
-                // scan didn't see is probably off, so it gets a shorter wait: with several
-                // lights off, the full wait for each would hold up finding one just turned on.
-                l.connect(adapter.getRemoteDevice(address), if (address in seen) GattClient.CONNECT_TIMEOUT_MS else UNSEEN_CONNECT_MS)
+                // The full wait even for a light the short scan missed: one that's on can
+                // still take several seconds to connect, and giving up early on it made
+                // connecting slower, not faster.
+                l.connect(adapter.getRemoteDevice(address))
                 link = l
                 sentMode.clear()
                 droppedAddress = null
@@ -316,7 +316,12 @@ class LightRig(private val app: Application) {
         val l = link ?: return
         val ok = mutableSetOf<Int>()
         val proxy = _nodes.value.firstOrNull { it.address == proxyAddress }
-        for (n in listOfNotNull(proxy) + _nodes.value.filter { it != proxy }) {
+        // A light that's off costs the full wait for its answer, so the ones that answered
+        // last time go first, and each light shows as online as soon as it answers rather
+        // than when every light has been tried.
+        val before = _reachable.value
+        val rest = _nodes.value.filter { it != proxy }.sortedBy { it.unicast !in before }
+        for (n in listOfNotNull(proxy) + rest) {
             // Lights we added answer Config Default TTL Get (device key); not every
             // model answers Nanlite reads (the PavoTube acts on writes but stays silent).
             val dk = deviceKey(n.unicast)
@@ -331,8 +336,10 @@ class LightRig(private val app: Application) {
             } catch (e: Exception) {
                 null
             }
-            if (reply != null) ok += n.unicast
-            else if (n == proxy && dk != null) {
+            if (reply != null) {
+                ok += n.unicast
+                if (link === l) _reachable.update { it + n.unicast }
+            } else if (n == proxy && dk != null) {
                 log("${n.name} isn't answering; reconnecting")
                 if (link === l) disconnect()
                 wake.trySend(Unit)
@@ -340,7 +347,8 @@ class LightRig(private val app: Application) {
             }
         }
         _nodes.value.firstOrNull { it.address == proxyAddress }?.let { ok += it.unicast }
-        _reachable.value = ok
+        // Not if the connection changed meanwhile: these answers were over the old one.
+        if (link === l) _reachable.value = ok
     }
 
     // --- Adding and removing lights -----------------------------------------------
@@ -569,8 +577,6 @@ class LightRig(private val app: Application) {
         const val WRITE_GAP_MS = 60L
         const val PING_INTERVAL_MS = 10_000L
         const val SCAN_MS = 1500L
-        /** How long to wait for a light the scan didn't see to connect. */
-        const val UNSEEN_CONNECT_MS = 6000L
         const val PROXY_UUID = "00001828-0000-1000-8000-00805f9b34fb"
         val DEFAULT_KEYS = linkedMapOf("default" to NanliteMeshLink.NANLITE_DEFAULT_APP_KEY)
     }
